@@ -3802,7 +3802,7 @@
             </div>
             <div class="field">
                 <label style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-                    <span>등록된 API 키 (<span id="apiKeyCountLabel">0개</span> · 한도/혼잡 시 자동 순환·재시도)</span>
+                    <span>등록된 API 키 (<span id="apiKeyCountLabel">0개</span> · 키당 1요청 잠금 · 503/타임아웃 키 교체 안 함)</span>
                     <button type="button" id="btnClearAllApiKeys" style="display:none; font-size:11px; padding:2px 8px; color:var(--red); box-shadow:none;" onclick="clearDraftApiKeys()">전체 삭제</button>
                 </label>
                 <div class="api-key-list" id="apiKeyList"></div>
@@ -3825,6 +3825,10 @@
                 <label for="customModelInput">커스텀 모델 ID</label>
                 <input type="text" id="customModelInput" placeholder="예: gemini-3.1-flash-lite">
             </div>
+            <label class="maker-check-row" title="끄면 현재 선택된 활성 키만 사용하고 절대 다른 키로 바꾸지 않습니다. 켜더라도 생성 중 타임아웃과 503 서버 혼잡에서는 키를 바꾸지 않습니다.">
+                <input type="checkbox" id="aiAutoSwitchCheck" checked>
+                <span>429 한도 초과·인증 오류 시 자동 키 교체 (끄면 현재 키 고정)</span>
+            </label>
             <div id="aiTestResult" style="font-size:12px; font-weight:600; min-height:18px;"></div>
             <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
                 <button type="button" onclick="testGeminiConnection()">연결 테스트</button>
@@ -4513,6 +4517,7 @@
             API_KEY: "ncs_gemini_api_key_v5",
             API_KEYS: "ncs_gemini_api_keys_v1",
             MODEL: "ncs_gemini_model_v5",
+            AUTO_SWITCH_KEY: "ncs_gemini_auto_switch_v1",
             THEME: "ncs_glass_theme_v6",
             ANSWERS: "ncs_cbt_answers_v5",
             STARS: "ncs_cbt_stars_v5",
@@ -11801,6 +11806,7 @@
             let apiKeys = [];
             let activeKeyIndex = 0;
             let model = DEFAULT_GEMINI_MODEL;
+            let autoSwitchKey = true;
             try {
                 const rawPool = localStorage.getItem(STORAGE.API_KEYS);
                 if (rawPool) {
@@ -11818,20 +11824,28 @@
                 }
                 const saved = (localStorage.getItem(STORAGE.MODEL) || DEFAULT_GEMINI_MODEL).trim();
                 model = DEPRECATED_GEMINI_MODEL_MAP[saved] || saved || DEFAULT_GEMINI_MODEL;
+                const rawAutoSwitch = localStorage.getItem(STORAGE.AUTO_SWITCH_KEY);
+                if (rawAutoSwitch === "false") autoSwitchKey = false;
             } catch (e) {}
             const apiKey = apiKeys[activeKeyIndex] || apiKeys[0] || "";
-            return { apiKey, apiKeys, activeKeyIndex, model };
+            return { apiKey, apiKeys, activeKeyIndex, model, autoSwitchKey };
         }
 
         function updateAiStatusUi() {
-            const { apiKey, apiKeys, model } = getGeminiConfig();
+            const { apiKey, apiKeys, activeKeyIndex, model, autoSwitchKey } = getGeminiConfig();
             const keyBtn = document.getElementById("aiKeyBtn");
             const badge = document.getElementById("modelBadge");
             if (keyBtn) {
                 keyBtn.classList.toggle("connected", Boolean(apiKey));
-                keyBtn.textContent = apiKey
-                    ? (apiKeys.length > 1 ? `AI 연결됨 (${apiKeys.length}키)` : "AI 연결됨")
-                    : "AI 키 연결";
+                if (!apiKey) {
+                    keyBtn.textContent = "AI 키 연결";
+                } else if (apiKeys.length > 1) {
+                    keyBtn.textContent = autoSwitchKey
+                        ? `AI 연결됨 (${apiKeys.length}키)`
+                        : `AI 연결됨 (#${activeKeyIndex + 1} 고정)`;
+                } else {
+                    keyBtn.textContent = "AI 연결됨";
+                }
             }
             if (badge) {
                 badge.textContent = apiKey ? model : "미연결";
@@ -11920,15 +11934,17 @@
         }
 
         function openAiSettingsModal() {
-            const { apiKeys, activeKeyIndex, model } = getGeminiConfig();
+            const { apiKeys, activeKeyIndex, model, autoSwitchKey } = getGeminiConfig();
             const keyInput = document.getElementById("apiKeyInput");
             const sel = document.getElementById("modelSelect");
             const customInput = document.getElementById("customModelInput");
+            const autoSwitchChk = document.getElementById("aiAutoSwitchCheck");
             const testRes = document.getElementById("aiTestResult");
 
             draftApiKeys = [...apiKeys];
             draftActiveKeyIdx = activeKeyIndex;
             if (keyInput) keyInput.value = "";
+            if (autoSwitchChk) autoSwitchChk.checked = autoSwitchKey !== false;
             if (testRes) testRes.textContent = "";
             renderDraftApiKeyList();
 
@@ -11974,16 +11990,19 @@
                 if (input) input.value = "";
             }
             const model = readSelectedModelFromModal();
+            const autoSwitchChk = document.getElementById("aiAutoSwitchCheck");
+            const autoSwitch = autoSwitchChk ? Boolean(autoSwitchChk.checked) : true;
             const saved = saveGeminiKeysPool(draftApiKeys, draftActiveKeyIdx);
             geminiKeyCooldownUntil.clear();
             geminiKeyDeadSet.clear();
             try {
                 localStorage.setItem(STORAGE.MODEL, model);
+                localStorage.setItem(STORAGE.AUTO_SWITCH_KEY, autoSwitch ? "true" : "false");
             } catch (e) {}
             updateAiStatusUi();
             closeModal("aiModal");
             showToast(saved.keys.length
-                ? `Gemini 설정을 저장했습니다 (키 ${saved.keys.length}개 · ${model})`
+                ? `Gemini 설정을 저장했습니다 (키 ${saved.keys.length}개 · ${model} · ${autoSwitch ? "자동교체 ON" : "현재 키 고정"})`
                 : "등록된 API 키를 모두 삭제했습니다."
             );
         }
@@ -12070,12 +12089,17 @@
         }
 
         function isKeyAuthError(status, msg) {
-            // 429(한도 초과)나 503(서버 혼잡)은 메시지에 'billing' 등이 들어가도 절대 고장난 키로 취급하지 않음
+            // 429(한도 초과)나 5xx(서버 혼잡)는 절대 고장난 키로 취급하지 않음
             if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) return false;
             if (isRateLimitError(status, msg)) return false;
+            const m = String(msg || "");
+            if (/api\s*key\s*not\s*valid|api_key_invalid|invalid\s*api\s*key|api\s*key\s*expired/i.test(m)) return true;
             if (status === 401) return true;
-            if (/api\s*key\s*not\s*valid|api_key_invalid|invalid\s*api\s*key/i.test(String(msg || ""))) return true;
-            if (status === 403 && !/high\s*demand|overloaded|unavailable/i.test(String(msg || ""))) return true;
+            if (status === 403) {
+                // 모델 권한·지역 제한·서버 혼잡성 403은 키 고장으로 오판하지 않음
+                if (/high\s*demand|overloaded|unavailable|location|region|country|not\s*supported|model/i.test(m)) return false;
+                return true;
+            }
             return false;
         }
 
@@ -12086,49 +12110,100 @@
 
         const GEMINI_KEY_RATE_COOLDOWN_MS = 60000;
         const GEMINI_TRANSIENT_RETRY_DELAY_MS = 3000;
+        const GEMINI_TRANSIENT_BACKOFF_MS = [3000, 6000, 10000];
         const geminiKeyCooldownUntil = new Map();
         const geminiKeyDeadSet = new Set();
+        const geminiKeyLockTails = new Map();
+
+        // 키당 동시 1요청 잠금 큐: 생성 중인 키에 다른 요청이 겹쳐 가짜 429/키 핑퐁이 나는 현상 원천 차단
+        async function withGeminiKeyLock(key, shouldAbort, taskFn) {
+            const prevTail = geminiKeyLockTails.get(key) || Promise.resolve();
+            let releaseLock;
+            const myGate = new Promise(resolve => { releaseLock = resolve; });
+            const nextTail = prevTail.then(() => myGate);
+            geminiKeyLockTails.set(key, nextTail);
+
+            try {
+                if (typeof shouldAbort === "function") {
+                    await new Promise((resolve, reject) => {
+                        let settled = false;
+                        const chk = setInterval(() => {
+                            if (!settled && shouldAbort()) {
+                                settled = true;
+                                clearInterval(chk);
+                                reject(new Error("사용자가 작업을 중지했습니다."));
+                            }
+                        }, 150);
+                        prevTail.finally(() => {
+                            if (!settled) {
+                                settled = true;
+                                clearInterval(chk);
+                                resolve();
+                            }
+                        });
+                    });
+                } else {
+                    await prevTail;
+                }
+                if (typeof shouldAbort === "function" && shouldAbort()) {
+                    throw new Error("사용자가 작업을 중지했습니다.");
+                }
+                return await taskFn();
+            } finally {
+                releaseLock();
+                if (geminiKeyLockTails.get(key) === nextTail) {
+                    geminiKeyLockTails.delete(key);
+                }
+            }
+        }
 
         async function callGeminiAPI({ prompt, systemPrompt = "", jsonMode = false, maxTokens = 4096, overrideKey = "", overrideModel = "", inlineParts = [], timeoutMs = 0, keySwitchDelayMs = 0, shouldAbort = null }) {
             const cfg = getGeminiConfig();
             const model = overrideModel || cfg.model;
+            const allowAutoSwitch = !overrideKey && cfg.autoSwitchKey !== false;
 
-            // 호출할 API 키 목록 구성 (429 60초 휴식 키 · 세션 인증실패 키 자동 회피)
+            // 호출할 API 키 목록 구성 (자동교체 OFF면 현재 활성 키 1개만 고정 사용)
             let orderedEntries = [];
             if (overrideKey) {
-                orderedEntries = [{ key: overrideKey, origIdx: -1 }];
+                const matchedIdx = cfg.apiKeys.indexOf(overrideKey);
+                orderedEntries = [{ key: overrideKey, origIdx: matchedIdx }];
             } else {
                 if (!cfg.apiKeys.length) {
                     openAiSettingsModal();
                     throw new Error("Gemini API 키가 연결되어 있지 않습니다. API 키를 먼저 입력해 주세요.");
                 }
-                const now = Date.now();
-                const readyEntries = [];
-                const coolingEntries = [];
-                for (let i = 0; i < cfg.apiKeys.length; i++) {
-                    const idx = (cfg.activeKeyIndex + i) % cfg.apiKeys.length;
-                    const key = cfg.apiKeys[idx];
-                    if (geminiKeyDeadSet.has(key)) continue;
-                    const until = geminiKeyCooldownUntil.get(key) || 0;
-                    if (until > now) {
-                        coolingEntries.push({ key, origIdx: idx, until });
-                    } else {
-                        if (until) geminiKeyCooldownUntil.delete(key);
-                        readyEntries.push({ key, origIdx: idx });
-                    }
-                }
-                if (readyEntries.length) {
-                    orderedEntries = readyEntries;
-                } else if (coolingEntries.length) {
-                    // 모든 정상 키가 429 휴식 중이면 가장 먼저 풀리는 키부터 재시도
-                    coolingEntries.sort((a, b) => a.until - b.until);
-                    orderedEntries = coolingEntries.map(({ key, origIdx }) => ({ key, origIdx }));
+                if (!allowAutoSwitch) {
+                    const fixedIdx = cfg.activeKeyIndex;
+                    orderedEntries = [{ key: cfg.apiKeys[fixedIdx], origIdx: fixedIdx }];
                 } else {
-                    // 모든 키가 dead로 분류된 경우 초기화 후 1회 전체 재시도
-                    geminiKeyDeadSet.clear();
+                    const now = Date.now();
+                    const readyEntries = [];
+                    const coolingEntries = [];
                     for (let i = 0; i < cfg.apiKeys.length; i++) {
                         const idx = (cfg.activeKeyIndex + i) % cfg.apiKeys.length;
-                        orderedEntries.push({ key: cfg.apiKeys[idx], origIdx: idx });
+                        const key = cfg.apiKeys[idx];
+                        if (geminiKeyDeadSet.has(key)) continue;
+                        const until = geminiKeyCooldownUntil.get(key) || 0;
+                        if (until > now) {
+                            coolingEntries.push({ key, origIdx: idx, until });
+                        } else {
+                            if (until) geminiKeyCooldownUntil.delete(key);
+                            readyEntries.push({ key, origIdx: idx });
+                        }
+                    }
+                    if (readyEntries.length) {
+                        orderedEntries = readyEntries;
+                    } else if (coolingEntries.length) {
+                        // 모든 정상 키가 429 휴식 중이면 가장 먼저 풀리는 키부터 재시도
+                        coolingEntries.sort((a, b) => a.until - b.until);
+                        orderedEntries = coolingEntries.map(({ key, origIdx }) => ({ key, origIdx }));
+                    } else {
+                        // 모든 키가 dead로 분류된 경우 초기화 후 1회 전체 재시도
+                        geminiKeyDeadSet.clear();
+                        for (let i = 0; i < cfg.apiKeys.length; i++) {
+                            const idx = (cfg.activeKeyIndex + i) % cfg.apiKeys.length;
+                            orderedEntries.push({ key: cfg.apiKeys[idx], origIdx: idx });
+                        }
                     }
                 }
             }
@@ -12152,9 +12227,11 @@
             }
             const payloadStr = JSON.stringify(body);
 
-            // 503·서버 혼잡은 동일 키로 3초 후 1회 재시도 후 교체 / 429는 60초 휴식 기록 후 즉시 다음 키로 교체
-            const defaultTimeout = maxTokens >= 8192 ? 180000 : 150000;
+            // 대형 생성이 도중에 끊기지 않도록 넉넉한 타임아웃 보장 (300초 / 210초)
+            const defaultTimeout = maxTokens >= 8192 ? 300000 : 210000;
             const reqTimeout = timeoutMs > 0 ? Math.max(15000, Number(timeoutMs)) : defaultTimeout;
+            const isQuickProbe = Boolean(overrideKey && maxTokens <= 64);
+            const maxSameKeyTransientRetries = isQuickProbe ? 0 : GEMINI_TRANSIENT_BACKOFF_MS.length;
             const failLogs = [];
             let lastErr = null;
 
@@ -12174,106 +12251,118 @@
                     throw new Error("사용자가 작업을 중지했습니다.");
                 }
                 const entry = orderedEntries[step];
-                const nextEntry = step < orderedEntries.length - 1 ? orderedEntries[step + 1] : null;
+                const nextEntry = (allowAutoSwitch && step < orderedEntries.length - 1) ? orderedEntries[step + 1] : null;
                 const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(entry.key)}`;
                 const keyTag = entry.origIdx >= 0 ? `#${entry.origIdx + 1}번 키` : "지정 키";
-                const maxSameKeyTransientRetries = overrideKey ? 0 : 1;
 
-                for (let sameTry = 0; sameTry <= maxSameKeyTransientRetries; sameTry++) {
-                    if (typeof shouldAbort === "function" && shouldAbort()) {
-                        throw new Error("사용자가 작업을 중지했습니다.");
-                    }
+                // 키당 1요청 잠금 큐 안에서 실행해 생성 중인 키의 동시 충돌 방지
+                const attemptRes = await withGeminiKeyLock(entry.key, shouldAbort, async () => {
+                    for (let sameTry = 0; sameTry <= maxSameKeyTransientRetries; sameTry++) {
+                        if (typeof shouldAbort === "function" && shouldAbort()) {
+                            throw new Error("사용자가 작업을 중지했습니다.");
+                        }
 
-                    let resp;
-                    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-                    const timerId = controller ? setTimeout(() => controller.abort(), reqTimeout) : null;
-                    try {
-                        resp = await fetch(endpoint, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: payloadStr,
-                            signal: controller ? controller.signal : undefined
-                        });
-                    } catch (netErr) {
+                        let resp;
+                        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+                        const timerId = controller ? setTimeout(() => controller.abort(), reqTimeout) : null;
+                        try {
+                            resp = await fetch(endpoint, {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: payloadStr,
+                                signal: controller ? controller.signal : undefined
+                            });
+                        } catch (netErr) {
+                            if (timerId) clearTimeout(timerId);
+                            const isTimeoutErr = Boolean(netErr && netErr.name === "AbortError");
+                            if (isTimeoutErr) {
+                                // 생성 중 타임아웃에서는 키 고장으로 오판하지 않고 절대 키를 바꾸지 않음
+                                throw new Error(`응답 시간 초과 (${Math.round(reqTimeout / 1000)}초) — 생성 중 지연으로 중단되었습니다 (키는 유지됨)`);
+                            }
+                            if (sameTry < maxSameKeyTransientRetries) {
+                                const retryMs = Math.max(GEMINI_TRANSIENT_BACKOFF_MS[sameTry] || GEMINI_TRANSIENT_RETRY_DELAY_MS, keySwitchDelayMs || 0);
+                                showToast(`${keyTag} 일시 연결 오류 → ${Math.round(retryMs / 1000)}초 후 동일 키 재시도 (${sameTry + 1}/${maxSameKeyTransientRetries})`);
+                                await waitSwitchCooldown(retryMs);
+                                continue;
+                            }
+                            throw netErr;
+                        }
                         if (timerId) clearTimeout(timerId);
-                        const isTimeoutErr = Boolean(netErr && netErr.name === "AbortError");
-                        lastErr = isTimeoutErr
-                            ? new Error(`응답 시간 초과 (${Math.round(reqTimeout / 1000)}초)`)
-                            : netErr;
-                        if (!isTimeoutErr && sameTry < maxSameKeyTransientRetries) {
-                            const retryMs = Math.max(GEMINI_TRANSIENT_RETRY_DELAY_MS, keySwitchDelayMs || 0);
-                            showToast(`${keyTag} 일시 연결 오류 → ${Math.round(retryMs / 1000)}초 후 동일 키 1회 재시도`);
-                            await waitSwitchCooldown(retryMs);
-                            continue;
+
+                        const data = await resp.json().catch(() => ({}));
+                        if (!resp.ok) {
+                            const status = resp.status;
+                            const msg = data?.error?.message || `HTTP ${status} 오류`;
+                            const errObj = new Error(msg);
+                            errObj.httpStatus = status;
+
+                            const isAuthFail = isKeyAuthError(status, msg);
+                            const isRateLimit = isRateLimitError(status, msg);
+                            const isTransient = isTransientServerError(status, msg);
+
+                            // 503 등 서버 순간 혼잡: 절대 키를 바꾸지 않고 동일 키에서 점진 대기(3→6→10초) 재시도
+                            if (isTransient && !isRateLimit && !isAuthFail) {
+                                if (sameTry < maxSameKeyTransientRetries) {
+                                    const retryMs = Math.max(GEMINI_TRANSIENT_BACKOFF_MS[sameTry] || GEMINI_TRANSIENT_RETRY_DELAY_MS, keySwitchDelayMs || 0);
+                                    showToast(`${keyTag} 서버 혼잡(${status || 503}) → ${Math.round(retryMs / 1000)}초 후 동일 키 재시도 (${sameTry + 1}/${maxSameKeyTransientRetries})`);
+                                    await waitSwitchCooldown(retryMs);
+                                    continue;
+                                }
+                                throw new Error(`서버 혼잡(${status || 503})이 지속되어 중단했습니다 (키는 유지됨): ${msg}`);
+                            }
+
+                            if (entry.origIdx >= 0) failLogs.push(`#${entry.origIdx + 1}(${status})`);
+                            if (isRateLimit && !overrideKey) {
+                                geminiKeyCooldownUntil.set(entry.key, Date.now() + GEMINI_KEY_RATE_COOLDOWN_MS);
+                            } else if (isAuthFail && !overrideKey) {
+                                geminiKeyDeadSet.add(entry.key);
+                            }
+
+                            // 오직 실제 429 한도 초과 또는 명확한 인증 오류이며 자동교체가 켜진 경우에만 다음 키로 전환
+                            if (nextEntry && (isAuthFail || isRateLimit)) {
+                                return {
+                                    switched: true,
+                                    err: errObj,
+                                    reasonLabel: isAuthFail
+                                        ? `키 인증 오류(${status} · 세션 제외)`
+                                        : `한도 초과(${status || 429} · 60초 휴식)`
+                                };
+                            }
+                            throw errObj;
                         }
-                        if (entry.origIdx >= 0) failLogs.push(`#${entry.origIdx + 1}(연결실패)`);
-                        if (nextEntry) {
-                            const secNote = keySwitchDelayMs > 0 ? ` (${Math.round(keySwitchDelayMs / 1000)}초 대기)` : "";
-                            showToast(`${keyTag} 연결 오류 → #${nextEntry.origIdx + 1}번 키로 교체${secNote}`);
-                            await waitSwitchCooldown(keySwitchDelayMs);
-                            break;
+
+                        const parts = data?.candidates?.[0]?.content?.parts || [];
+                        const text = parts.map(p => p.text || "").join("").trim();
+                        if (!text) {
+                            const reason = data?.candidates?.[0]?.finishReason || "빈 응답";
+                            throw new Error(`AI 응답을 받지 못했습니다 (${reason})`);
                         }
-                        step = orderedEntries.length;
-                        break;
+
+                        return { switched: false, text };
                     }
-                    if (timerId) clearTimeout(timerId);
+                    throw new Error("AI 요청에 실패했습니다.");
+                });
 
-                    const data = await resp.json().catch(() => ({}));
-                    if (!resp.ok) {
-                        const status = resp.status;
-                        const msg = data?.error?.message || `HTTP ${status} 오류`;
-                        lastErr = new Error(msg);
-
-                        const isAuthFail = isKeyAuthError(status, msg);
-                        const isRateLimit = isRateLimitError(status, msg);
-                        const isTransient = isTransientServerError(status, msg);
-
-                        // 503 등 서버 순간 혼잡: 키를 바로 바꾸지 않고 동일 키로 3초 후 1회 재시도
-                        if (isTransient && !isRateLimit && !isAuthFail && sameTry < maxSameKeyTransientRetries) {
-                            const retryMs = Math.max(GEMINI_TRANSIENT_RETRY_DELAY_MS, keySwitchDelayMs || 0);
-                            showToast(`${keyTag} 서버 혼잡(${status || 503}) → ${Math.round(retryMs / 1000)}초 후 동일 키 1회 재시도`);
-                            await waitSwitchCooldown(retryMs);
-                            continue;
-                        }
-
-                        if (entry.origIdx >= 0) failLogs.push(`#${entry.origIdx + 1}(${status})`);
-                        if (isRateLimit && !overrideKey) {
-                            geminiKeyCooldownUntil.set(entry.key, Date.now() + GEMINI_KEY_RATE_COOLDOWN_MS);
-                        } else if (isAuthFail && !overrideKey) {
-                            geminiKeyDeadSet.add(entry.key);
-                        }
-
-                        if (nextEntry && (isAuthFail || isRateLimit || isTransient)) {
-                            const reasonLabel = isAuthFail
-                                ? `키 오류(${status} · 세션 제외)`
-                                : (isRateLimit ? `한도 초과(${status || 429} · 60초 휴식)` : `서버 혼잡(${status || 503})`);
-                            const secNote = keySwitchDelayMs > 0 ? ` (${Math.round(keySwitchDelayMs / 1000)}초 대기)` : "";
-                            showToast(`${keyTag} ${reasonLabel} → #${nextEntry.origIdx + 1}번 키로 교체${secNote}`);
-                            await waitSwitchCooldown(keySwitchDelayMs);
-                            break;
-                        }
-                        throw lastErr;
-                    }
-
-                    const parts = data?.candidates?.[0]?.content?.parts || [];
-                    const text = parts.map(p => p.text || "").join("").trim();
-                    if (!text) {
-                        const reason = data?.candidates?.[0]?.finishReason || "빈 응답";
-                        throw new Error(`AI 응답을 받지 못했습니다 (${reason})`);
-                    }
-
-                    // 정상 응답 시 쿨다운 해제 + 활성 키 고정
-                    if (!overrideKey) {
-                        geminiKeyCooldownUntil.delete(entry.key);
-                        geminiKeyDeadSet.delete(entry.key);
-                        if (entry.origIdx >= 0 && entry.origIdx !== cfg.activeKeyIndex) {
-                            saveGeminiKeysPool(cfg.apiKeys, entry.origIdx);
-                            updateAiStatusUi();
-                            showToast(`#${entry.origIdx + 1}번 키로 정상 완료 (활성 키 고정)`);
-                        }
-                    }
-                    return text;
+                if (attemptRes && attemptRes.switched) {
+                    lastErr = attemptRes.err;
+                    const secNote = keySwitchDelayMs > 0 ? ` (${Math.round(keySwitchDelayMs / 1000)}초 대기)` : "";
+                    showToast(`${keyTag} ${attemptRes.reasonLabel} → #${nextEntry.origIdx + 1}번 키로 교체${secNote}`);
+                    await waitSwitchCooldown(keySwitchDelayMs);
+                    continue;
                 }
+
+                // 정상 응답 시 쿨다운 해제 (실제 키 교체가 일어난 경우에만 활성 키 갱신해 핑퐁 방지)
+                if (!overrideKey) {
+                    geminiKeyCooldownUntil.delete(entry.key);
+                    geminiKeyDeadSet.delete(entry.key);
+                    const latestCfg = getGeminiConfig();
+                    if (allowAutoSwitch && step > 0 && entry.origIdx >= 0 && entry.origIdx !== latestCfg.activeKeyIndex) {
+                        saveGeminiKeysPool(latestCfg.apiKeys, entry.origIdx);
+                        updateAiStatusUi();
+                        showToast(`#${entry.origIdx + 1}번 키로 정상 완료 (활성 키 고정)`);
+                    }
+                }
+                return attemptRes.text;
             }
 
             if (lastErr && failLogs.length > 1) {
@@ -15676,27 +15765,22 @@ ${qObj.choices.join("\n")}
                             });
                         } catch (firstErr) {
                             if (aiMakerAbortFlag) throw firstErr;
+                            const status = Number(firstErr?.httpStatus || 0);
                             const msg = String(firstErr?.message || "");
-                            if (isTransientServerError(0, msg) && !isRateLimitError(0, msg) && !isKeyAuthError(0, msg)) {
-                                showToast(`#${worker.origIdx + 1}번 키 혼잡 → 3초 후 동일 키 1회 재시도`);
-                                await waitLocal(GEMINI_TRANSIENT_RETRY_DELAY_MS);
-                                worker.lastReqAt = Date.now();
-                                return await callGeminiAPI({
-                                    ...apiParams,
-                                    overrideKey: worker.key,
-                                    shouldAbort: () => aiMakerAbortFlag
-                                });
-                            }
-                            if (isRateLimitError(0, msg)) {
+                            const allowFallback = getGeminiConfig().autoSwitchKey !== false;
+                            // 503·타임아웃에서는 키를 교체하지 않음 (callGeminiAPI 내부에서 이미 동일 키 점진 재시도 완료)
+                            if (isRateLimitError(status, msg)) {
                                 geminiKeyCooldownUntil.set(worker.key, Date.now() + GEMINI_KEY_RATE_COOLDOWN_MS);
+                                if (!allowFallback) throw firstErr;
                                 showToast(`#${worker.origIdx + 1}번 키 429 한도 초과(60초 휴식) → 예비 키로 자동 전환`);
-                            } else if (isKeyAuthError(0, msg)) {
+                            } else if (isKeyAuthError(status, msg)) {
                                 geminiKeyDeadSet.add(worker.key);
+                                if (!allowFallback) throw firstErr;
                                 showToast(`#${worker.origIdx + 1}번 키 인증 오류 → 예비 키로 자동 전환`);
                             } else {
                                 throw firstErr;
                             }
-                            // 전용 키 실패 시 정상 키 풀로 안전 폴백
+                            // 자동교체 ON인 429/인증 오류일 때만 예비 키 풀로 폴백
                             return await callGeminiAPI({
                                 ...apiParams,
                                 overrideKey: "",
