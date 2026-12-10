@@ -3548,7 +3548,7 @@
     <div class="modal" id="jsManagerModal" onclick="if(event.target===this) closeModal('jsManagerModal')">
         <div class="modal-card" style="max-width:580px;">
             <div class="modal-head">
-                <span>파일 관리 · 백업 · 동기화</span>
+                <span>파일 관리 · 백업 · 클라우드</span>
                 <button type="button" class="circle-btn" style="width:32px; height:32px; font-size:13px;" onclick="closeModal('jsManagerModal')">✕</button>
             </div>
 
@@ -3570,6 +3570,7 @@
                             <span id="localImgCountLabel">이미지(.webp) 연결</span>
                             <input type="file" id="localImgInput" accept="image/*" multiple onchange="handleLocalImageFiles(event)">
                         </label>
+                        <button type="button" style="font-size:12.5px; padding:8px 14px;" onclick="closeModal('jsManagerModal'); openPdfImportModal();" title="원본 PDF를 업로드하면 AI와 시험지 표·그래프 엔진을 협업해 JS로 변환하고 바로 화면에 띄웁니다">PDF 추가</button>
                     </div>
                     <button type="button" style="font-size:12px; padding:8px 13px;" onclick="togglePasteSection()">코드 붙여넣기</button>
                 </div>
@@ -4207,7 +4208,8 @@
                 <div class="field">
                     <label for="pdfModeSelect">변환 방식</label>
                     <select id="pdfModeSelect">
-                        <option value="auto1">1문항씩 정밀 변환 (시작번호 자동 인식 · 최고 정밀 권장)</option>
+                        <option value="auto3" selected>3문항씩 균형 변환 (속도·정밀도 최적 · 3초 쿨타임)</option>
+                        <option value="auto1">1문항씩 정밀 변환 (시작번호 자동 인식 · 최고 정밀)</option>
                         <option value="auto5">5문항씩 자동 분할 (긴 PDF 빠른 변환)</option>
                         <option value="single">한 번에 전체 변환 (짧은 PDF · 지정 문항 일괄)</option>
                     </select>
@@ -4365,6 +4367,11 @@
             <label class="maker-check-row">
                 <input type="checkbox" id="makerVerifyCheck" checked>
                 <span>생성 직후 AI 자동 검산·정답 검증 실행 (오류·복수정답 방지)</span>
+            </label>
+
+            <label class="maker-check-row" id="makerParallelRow" title="서로 다른 Google 프로젝트(또는 계정)에서 발급한 API 키가 2개 이상일 때만 켜세요. 같은 프로젝트 키끼리 병렬 호출하면 429 한도 초과가 늘어날 수 있습니다.">
+                <input type="checkbox" id="makerParallelCheck">
+                <span id="makerParallelLabel">다중 API 키 병렬 생성 (기본 OFF · 서로 다른 프로젝트 키 2개 이상 권장)</span>
             </label>
 
             <div class="pdf-progress-bar" id="makerProgressWrap">
@@ -11968,6 +11975,8 @@
             }
             const model = readSelectedModelFromModal();
             const saved = saveGeminiKeysPool(draftApiKeys, draftActiveKeyIdx);
+            geminiKeyCooldownUntil.clear();
+            geminiKeyDeadSet.clear();
             try {
                 localStorage.setItem(STORAGE.MODEL, model);
             } catch (e) {}
@@ -12075,11 +12084,16 @@
             return /high\s*demand|spikes?\s*in\s*demand|overloaded|unavailable|temporar(?:y|ily)|try\s*again|timeout|timed\s*out|deadline|failed\s*to\s*fetch|network|internal/i.test(String(msg || ""));
         }
 
-        async function callGeminiAPI({ prompt, systemPrompt = "", jsonMode = false, maxTokens = 4096, overrideKey = "", overrideModel = "", inlineParts = [], timeoutMs = 0 }) {
+        const GEMINI_KEY_RATE_COOLDOWN_MS = 60000;
+        const GEMINI_TRANSIENT_RETRY_DELAY_MS = 3000;
+        const geminiKeyCooldownUntil = new Map();
+        const geminiKeyDeadSet = new Set();
+
+        async function callGeminiAPI({ prompt, systemPrompt = "", jsonMode = false, maxTokens = 4096, overrideKey = "", overrideModel = "", inlineParts = [], timeoutMs = 0, keySwitchDelayMs = 0, shouldAbort = null }) {
             const cfg = getGeminiConfig();
             const model = overrideModel || cfg.model;
 
-            // 호출할 API 키 목록 구성 (현재 활성 키부터 순서대로 순환)
+            // 호출할 API 키 목록 구성 (429 60초 휴식 키 · 세션 인증실패 키 자동 회피)
             let orderedEntries = [];
             if (overrideKey) {
                 orderedEntries = [{ key: overrideKey, origIdx: -1 }];
@@ -12088,9 +12102,34 @@
                     openAiSettingsModal();
                     throw new Error("Gemini API 키가 연결되어 있지 않습니다. API 키를 먼저 입력해 주세요.");
                 }
+                const now = Date.now();
+                const readyEntries = [];
+                const coolingEntries = [];
                 for (let i = 0; i < cfg.apiKeys.length; i++) {
                     const idx = (cfg.activeKeyIndex + i) % cfg.apiKeys.length;
-                    orderedEntries.push({ key: cfg.apiKeys[idx], origIdx: idx });
+                    const key = cfg.apiKeys[idx];
+                    if (geminiKeyDeadSet.has(key)) continue;
+                    const until = geminiKeyCooldownUntil.get(key) || 0;
+                    if (until > now) {
+                        coolingEntries.push({ key, origIdx: idx, until });
+                    } else {
+                        if (until) geminiKeyCooldownUntil.delete(key);
+                        readyEntries.push({ key, origIdx: idx });
+                    }
+                }
+                if (readyEntries.length) {
+                    orderedEntries = readyEntries;
+                } else if (coolingEntries.length) {
+                    // 모든 정상 키가 429 휴식 중이면 가장 먼저 풀리는 키부터 재시도
+                    coolingEntries.sort((a, b) => a.until - b.until);
+                    orderedEntries = coolingEntries.map(({ key, origIdx }) => ({ key, origIdx }));
+                } else {
+                    // 모든 키가 dead로 분류된 경우 초기화 후 1회 전체 재시도
+                    geminiKeyDeadSet.clear();
+                    for (let i = 0; i < cfg.apiKeys.length; i++) {
+                        const idx = (cfg.activeKeyIndex + i) % cfg.apiKeys.length;
+                        orderedEntries.push({ key: cfg.apiKeys[idx], origIdx: idx });
+                    }
                 }
             }
 
@@ -12113,77 +12152,128 @@
             }
             const payloadStr = JSON.stringify(body);
 
-            // 초 단위 대기 및 다중 바퀴 반복 없이, 각 키당 1회씩만 요청하고 실제 에러가 돌아왔을 때만 다음 키로 즉시 교체
+            // 503·서버 혼잡은 동일 키로 3초 후 1회 재시도 후 교체 / 429는 60초 휴식 기록 후 즉시 다음 키로 교체
             const defaultTimeout = maxTokens >= 8192 ? 180000 : 150000;
             const reqTimeout = timeoutMs > 0 ? Math.max(15000, Number(timeoutMs)) : defaultTimeout;
             const failLogs = [];
             let lastErr = null;
 
+            const waitSwitchCooldown = async (ms) => {
+                if (!(ms > 0)) return;
+                const until = Date.now() + ms;
+                while (Date.now() < until) {
+                    if (typeof shouldAbort === "function" && shouldAbort()) {
+                        throw new Error("사용자가 작업을 중지했습니다.");
+                    }
+                    await new Promise(r => setTimeout(r, Math.min(150, Math.max(20, until - Date.now()))));
+                }
+            };
+
             for (let step = 0; step < orderedEntries.length; step++) {
+                if (typeof shouldAbort === "function" && shouldAbort()) {
+                    throw new Error("사용자가 작업을 중지했습니다.");
+                }
                 const entry = orderedEntries[step];
                 const nextEntry = step < orderedEntries.length - 1 ? orderedEntries[step + 1] : null;
                 const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(entry.key)}`;
+                const keyTag = entry.origIdx >= 0 ? `#${entry.origIdx + 1}번 키` : "지정 키";
+                const maxSameKeyTransientRetries = overrideKey ? 0 : 1;
 
-                let resp;
-                const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-                const timerId = controller ? setTimeout(() => controller.abort(), reqTimeout) : null;
-                try {
-                    resp = await fetch(endpoint, {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: payloadStr,
-                        signal: controller ? controller.signal : undefined
-                    });
-                } catch (netErr) {
+                for (let sameTry = 0; sameTry <= maxSameKeyTransientRetries; sameTry++) {
+                    if (typeof shouldAbort === "function" && shouldAbort()) {
+                        throw new Error("사용자가 작업을 중지했습니다.");
+                    }
+
+                    let resp;
+                    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+                    const timerId = controller ? setTimeout(() => controller.abort(), reqTimeout) : null;
+                    try {
+                        resp = await fetch(endpoint, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: payloadStr,
+                            signal: controller ? controller.signal : undefined
+                        });
+                    } catch (netErr) {
+                        if (timerId) clearTimeout(timerId);
+                        const isTimeoutErr = Boolean(netErr && netErr.name === "AbortError");
+                        lastErr = isTimeoutErr
+                            ? new Error(`응답 시간 초과 (${Math.round(reqTimeout / 1000)}초)`)
+                            : netErr;
+                        if (!isTimeoutErr && sameTry < maxSameKeyTransientRetries) {
+                            const retryMs = Math.max(GEMINI_TRANSIENT_RETRY_DELAY_MS, keySwitchDelayMs || 0);
+                            showToast(`${keyTag} 일시 연결 오류 → ${Math.round(retryMs / 1000)}초 후 동일 키 1회 재시도`);
+                            await waitSwitchCooldown(retryMs);
+                            continue;
+                        }
+                        if (entry.origIdx >= 0) failLogs.push(`#${entry.origIdx + 1}(연결실패)`);
+                        if (nextEntry) {
+                            const secNote = keySwitchDelayMs > 0 ? ` (${Math.round(keySwitchDelayMs / 1000)}초 대기)` : "";
+                            showToast(`${keyTag} 연결 오류 → #${nextEntry.origIdx + 1}번 키로 교체${secNote}`);
+                            await waitSwitchCooldown(keySwitchDelayMs);
+                            break;
+                        }
+                        step = orderedEntries.length;
+                        break;
+                    }
                     if (timerId) clearTimeout(timerId);
-                    lastErr = netErr && netErr.name === "AbortError"
-                        ? new Error(`응답 시간 초과 (${Math.round(reqTimeout / 1000)}초)`)
-                        : netErr;
-                    if (entry.origIdx >= 0) failLogs.push(`#${entry.origIdx + 1}(연결실패)`);
-                    if (nextEntry) {
-                        showToast(`#${entry.origIdx + 1}번 키 연결 오류 발생 → #${nextEntry.origIdx + 1}번 키로 교체`);
-                        continue;
+
+                    const data = await resp.json().catch(() => ({}));
+                    if (!resp.ok) {
+                        const status = resp.status;
+                        const msg = data?.error?.message || `HTTP ${status} 오류`;
+                        lastErr = new Error(msg);
+
+                        const isAuthFail = isKeyAuthError(status, msg);
+                        const isRateLimit = isRateLimitError(status, msg);
+                        const isTransient = isTransientServerError(status, msg);
+
+                        // 503 등 서버 순간 혼잡: 키를 바로 바꾸지 않고 동일 키로 3초 후 1회 재시도
+                        if (isTransient && !isRateLimit && !isAuthFail && sameTry < maxSameKeyTransientRetries) {
+                            const retryMs = Math.max(GEMINI_TRANSIENT_RETRY_DELAY_MS, keySwitchDelayMs || 0);
+                            showToast(`${keyTag} 서버 혼잡(${status || 503}) → ${Math.round(retryMs / 1000)}초 후 동일 키 1회 재시도`);
+                            await waitSwitchCooldown(retryMs);
+                            continue;
+                        }
+
+                        if (entry.origIdx >= 0) failLogs.push(`#${entry.origIdx + 1}(${status})`);
+                        if (isRateLimit && !overrideKey) {
+                            geminiKeyCooldownUntil.set(entry.key, Date.now() + GEMINI_KEY_RATE_COOLDOWN_MS);
+                        } else if (isAuthFail && !overrideKey) {
+                            geminiKeyDeadSet.add(entry.key);
+                        }
+
+                        if (nextEntry && (isAuthFail || isRateLimit || isTransient)) {
+                            const reasonLabel = isAuthFail
+                                ? `키 오류(${status} · 세션 제외)`
+                                : (isRateLimit ? `한도 초과(${status || 429} · 60초 휴식)` : `서버 혼잡(${status || 503})`);
+                            const secNote = keySwitchDelayMs > 0 ? ` (${Math.round(keySwitchDelayMs / 1000)}초 대기)` : "";
+                            showToast(`${keyTag} ${reasonLabel} → #${nextEntry.origIdx + 1}번 키로 교체${secNote}`);
+                            await waitSwitchCooldown(keySwitchDelayMs);
+                            break;
+                        }
+                        throw lastErr;
                     }
-                    break;
-                }
-                if (timerId) clearTimeout(timerId);
 
-                const data = await resp.json().catch(() => ({}));
-                if (!resp.ok) {
-                    const status = resp.status;
-                    const msg = data?.error?.message || `HTTP ${status} 오류`;
-                    lastErr = new Error(msg);
-                    if (entry.origIdx >= 0) failLogs.push(`#${entry.origIdx + 1}(${status})`);
-
-                    const isAuthFail = isKeyAuthError(status, msg);
-                    const isRateLimit = isRateLimitError(status, msg);
-                    const isTransient = isTransientServerError(status, msg);
-
-                    // 실제로 에러 응답(키 오류 · 한도 초과 · 503 high demand 등)이 왔을 때만 다음 키로 즉시 교체
-                    if (nextEntry && (isAuthFail || isRateLimit || isTransient)) {
-                        const reasonLabel = isAuthFail
-                            ? `키 오류(${status})`
-                            : (isRateLimit ? `한도 초과(${status || 429})` : `서버 혼잡(${status || 503})`);
-                        showToast(`#${entry.origIdx + 1}번 키 ${reasonLabel} → #${nextEntry.origIdx + 1}번 키로 교체`);
-                        continue;
+                    const parts = data?.candidates?.[0]?.content?.parts || [];
+                    const text = parts.map(p => p.text || "").join("").trim();
+                    if (!text) {
+                        const reason = data?.candidates?.[0]?.finishReason || "빈 응답";
+                        throw new Error(`AI 응답을 받지 못했습니다 (${reason})`);
                     }
-                    throw lastErr;
-                }
 
-                const parts = data?.candidates?.[0]?.content?.parts || [];
-                const text = parts.map(p => p.text || "").join("").trim();
-                if (!text) {
-                    const reason = data?.candidates?.[0]?.finishReason || "빈 응답";
-                    throw new Error(`AI 응답을 받지 못했습니다 (${reason})`);
+                    // 정상 응답 시 쿨다운 해제 + 활성 키 고정
+                    if (!overrideKey) {
+                        geminiKeyCooldownUntil.delete(entry.key);
+                        geminiKeyDeadSet.delete(entry.key);
+                        if (entry.origIdx >= 0 && entry.origIdx !== cfg.activeKeyIndex) {
+                            saveGeminiKeysPool(cfg.apiKeys, entry.origIdx);
+                            updateAiStatusUi();
+                            showToast(`#${entry.origIdx + 1}번 키로 정상 완료 (활성 키 고정)`);
+                        }
+                    }
+                    return text;
                 }
-
-                // 정상 작동한 키가 나오면 즉시 활성 키로 고정하고 종료 (이후 키는 절대 호출하지 않음)
-                if (!overrideKey && entry.origIdx >= 0 && entry.origIdx !== cfg.activeKeyIndex) {
-                    saveGeminiKeysPool(cfg.apiKeys, entry.origIdx);
-                    updateAiStatusUi();
-                    showToast(`#${entry.origIdx + 1}번 키로 정상 완료 (활성 키 고정)`);
-                }
-                return text;
             }
 
             if (lastErr && failLogs.length > 1) {
@@ -14196,7 +14286,9 @@ ${extraHint ? `- 사용자 추가 보정 요청: ${extraHint}` : ""}
                 systemPrompt: scanSystemPrompt,
                 jsonMode: true,
                 maxTokens: 2048,
-                inlineParts
+                inlineParts,
+                keySwitchDelayMs: 3000,
+                shouldAbort: () => pdfImportAbortFlag
             });
             const parsed = safeParseGeminiJson(raw);
 
@@ -14493,9 +14585,24 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
             if (btnStop) btnStop.style.display = "inline-flex";
             setPdfProgress(5, true);
 
+            const PDF_AI_COOLDOWN_MS = 3000;
+            const waitPdfCooldown = async (ms, reasonLabel = "") => {
+                if (!(ms > 0) || pdfImportAbortFlag) return;
+                const until = Date.now() + ms;
+                while (Date.now() < until && !pdfImportAbortFlag) {
+                    const remainSec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
+                    if (statusEl) {
+                        statusEl.style.color = "var(--accent)";
+                        const prefix = reasonLabel ? `${escapeHtml(reasonLabel)} · ` : "";
+                        statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> ${prefix}API 안정화 쿨타임 대기 중 (${remainSec}초)...`;
+                    }
+                    await new Promise(r => setTimeout(r, Math.min(200, Math.max(30, until - Date.now()))));
+                }
+            };
+
             const subjectOpt = document.getElementById("pdfSubjectSelect")?.value || "auto";
             const typeOpt = document.getElementById("pdfTypeSelect")?.value || "auto";
-            const modeOpt = document.getElementById("pdfModeSelect")?.value || "auto1";
+            const modeOpt = document.getElementById("pdfModeSelect")?.value || "auto3";
             const rangeRaw = (document.getElementById("pdfRangeInput")?.value || "").trim();
             const examNameOpt = (document.getElementById("pdfExamNameInput")?.value || "").trim();
             const answerRaw = (document.getElementById("pdfAnswerInput")?.value || "").trim();
@@ -14518,15 +14625,29 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                 const systemPrompt = "당신은 NCS·PSAT·공무원 기출문제 PDF를 웹 CBT 시험지 렌더러 엔진(다단 병합 마크다운 표, 대각선 헤더, 세로 분수, 22종+ SVG 차트·달력: 피라미드·순서도·상자그림·누적면적·원형확대·묶음누적·방사형·토너먼트·달력 포함) 전용 JSON으로 완벽하게 변환하는 전문 엔진입니다. 모든 수치·표·그래프·보기·선지를 원본과 동일하게 보존하며 요청한 JSON 객체만 출력하세요.";
                 const accumulatedMap = new Map();
                 const failedLabels = [];
-                let detectedExamName = examNameOpt || baseStem;
+                // 같은 PDF에서 배치/키 전환마다 시험명이 미세하게 달라져 중복 시험지가 생성되는 현상 원천 차단 (1회 고정)
+                const existingSameSrcExam = !examNameOpt
+                    ? (allQuestions.find(q => q && q.sourceFile === sourceFileName && q.exam)?.exam || "")
+                    : "";
+                let lockedExamName = examNameOpt || existingSameSrcExam || "";
+                let detectedExamName = lockedExamName || baseStem;
                 let detectedYear = "";
                 let detectedBook = "";
                 let lastDiagReason = "";
+                let didAnyPdfApiCall = false;
 
                 const normalizeBatchItems = (parsedObj, expectedNums = null) => {
                     const rawArr = extractPdfQuestionArray(parsedObj);
-                    const batchExam = examNameOpt || (parsedObj && typeof parsedObj.exam === "string" && parsedObj.exam.trim()) || detectedExamName;
-                    if (batchExam) detectedExamName = batchExam;
+                    if (!lockedExamName) {
+                        const firstCandidate = (parsedObj && typeof parsedObj.exam === "string" && parsedObj.exam.trim())
+                            || (rawArr[0] && typeof rawArr[0].exam === "string" && rawArr[0].exam.trim())
+                            || "";
+                        if (firstCandidate) {
+                            lockedExamName = firstCandidate.replace(/\s+/g, " ").trim();
+                            detectedExamName = lockedExamName;
+                        }
+                    }
+                    const unifiedExamName = lockedExamName || detectedExamName;
                     const batchYear = (parsedObj && parsedObj.year) ? String(parsedObj.year).trim() : detectedYear;
                     if (batchYear) detectedYear = batchYear;
                     const batchBook = (parsedObj && parsedObj.bookType) ? String(parsedObj.bookType).trim() : detectedBook;
@@ -14570,7 +14691,7 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                             sourceFile: sourceFileName,
                             category: `${catSubj}_${catType}`,
                             year: rawQ.year ? String(rawQ.year) : batchYear,
-                            exam: examNameOpt || (rawQ.exam ? String(rawQ.exam) : detectedExamName),
+                            exam: unifiedExamName,
                             subject: subjectOpt !== "auto" ? defaultSubjName : (rawQ.subject ? String(rawQ.subject) : defaultSubjName),
                             bookType: rawQ.bookType ? String(rawQ.bookType) : batchBook,
                             number: /^\d+$/.test(numKey) ? Number(numKey) : numKey,
@@ -14595,7 +14716,7 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                         codeArea.value = lastConvertedPdfJs;
                         summaryEl.textContent = `변환 누적: ${partialList.length}문항 (${sourceFileName})`;
                     }
-                    focusImportedPdfQuestions(sourceFileName, detectedExamName);
+                    focusImportedPdfQuestions(sourceFileName, lockedExamName || detectedExamName);
                 };
 
                 const runSinglePassAll = async (customNums = null) => {
@@ -14605,22 +14726,25 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                             : `PDF에서 다음 번호의 문항만 정확히 변환: ${customNums.map(n => `${n}번`).join(", ")}`)
                         : "PDF에 수록된 시작 번호부터 마지막 번호까지 전체 문항을 빠짐없이 변환";
                     const prompt = buildPdfToJsEnginePrompt({
-                        subjectOpt, typeOpt, examNameOpt, rangeLabel,
+                        subjectOpt, typeOpt, examNameOpt: lockedExamName || examNameOpt, rangeLabel,
                         answerHintText: answerRaw, extraHint, primaryFileName: primaryFile.name,
                         singleQuestionMode: Boolean(Array.isArray(customNums) && customNums.length === 1)
                     });
+                    didAnyPdfApiCall = true;
                     const raw = await callGeminiAPI({
                         prompt,
                         systemPrompt,
                         jsonMode: true,
                         maxTokens: (Array.isArray(customNums) && customNums.length === 1) ? 8192 : 16384,
-                        inlineParts
+                        inlineParts,
+                        keySwitchDelayMs: PDF_AI_COOLDOWN_MS,
+                        shouldAbort: () => pdfImportAbortFlag
                     });
                     const parsed = safeParseGeminiJson(raw);
                     return normalizeBatchItems(parsed, customNums);
                 };
 
-                // 범위 미입력 + 분할 모드(auto1 / auto5)인 경우: PDF의 실제 시작 번호 & 문항 목록 자동 스캔
+                // 범위 미입력 + 분할 모드(auto1 / auto3 / auto5)인 경우: PDF의 실제 시작 번호 & 문항 목록 자동 스캔
                 if (!targetNumbers && modeOpt !== "single") {
                     setPdfProgress(10, true);
                     if (statusEl) {
@@ -14628,8 +14752,13 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                         statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> PDF 시작 번호 및 전체 문항 목록 자동 인식 중...`;
                     }
                     try {
+                        const hadCachedScan = Boolean(lastScannedPdfMeta && lastScannedPdfMeta.sig === getPdfFilesSignature());
                         const scanMeta = await detectPdfQuestionNumbers(inlineParts, primaryFile.name);
-                        if (scanMeta.exam && !examNameOpt) detectedExamName = scanMeta.exam;
+                        if (!hadCachedScan) didAnyPdfApiCall = true;
+                        if (scanMeta.exam && !lockedExamName) {
+                            lockedExamName = scanMeta.exam.replace(/\s+/g, " ").trim();
+                            detectedExamName = lockedExamName;
+                        }
                         if (scanMeta.year) detectedYear = scanMeta.year;
                         if (scanMeta.bookType) detectedBook = scanMeta.bookType;
                         if (scanMeta.numbers.length) {
@@ -14640,26 +14769,32 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                             }
                         }
                     } catch (scanErr) {
+                        didAnyPdfApiCall = true;
                         lastDiagReason = `번호 스캔 오류(${scanErr.message})`;
                     }
                 }
 
                 if (modeOpt === "single" || (!targetNumbers && modeOpt !== "single")) {
-                    // 한 번에 변환하거나, 번호 자동 스캔에서 번호를 못 찾은 비정형 PDF는 전체 1회 변환으로 자동 폴백
-                    if (statusEl) {
-                        statusEl.style.color = "var(--accent)";
-                        const msg = Array.isArray(targetNumbers) && targetNumbers.length
-                            ? `${targetNumbers.map(n => `${n}번`).join(", ")} 문항 일괄 변환 중...`
-                            : "Gemini AI가 PDF 원본 표·그래프·지문을 일괄 변환 중...";
-                        statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> ${escapeHtml(msg)}`;
+                    if (didAnyPdfApiCall && !pdfImportAbortFlag) {
+                        await waitPdfCooldown(PDF_AI_COOLDOWN_MS, "일괄 변환 준비");
                     }
-                    setPdfProgress(40, true);
-                    await runSinglePassAll(targetNumbers);
-                    flushPartialToUi();
-                    setPdfProgress(100, true);
+                    // 한 번에 변환하거나, 번호 자동 스캔에서 번호를 못 찾은 비정형 PDF는 전체 1회 변환으로 자동 폴백
+                    if (!pdfImportAbortFlag) {
+                        if (statusEl) {
+                            statusEl.style.color = "var(--accent)";
+                            const msg = Array.isArray(targetNumbers) && targetNumbers.length
+                                ? `${targetNumbers.map(n => `${n}번`).join(", ")} 문항 일괄 변환 중...`
+                                : "Gemini AI가 PDF 원본 표·그래프·지문을 일괄 변환 중...";
+                            statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> ${escapeHtml(msg)}`;
+                        }
+                        setPdfProgress(40, true);
+                        await runSinglePassAll(targetNumbers);
+                        flushPartialToUi();
+                        setPdfProgress(100, true);
+                    }
                 } else {
-                    // 1문항씩(auto1) 또는 5문항씩(auto5) 자동 인식된/지정된 번호 기준 정밀 순차 변환
-                    const chunkSize = modeOpt === "auto1" ? 1 : 5;
+                    // 1문항씩(auto1), 3문항씩(auto3), 5문항씩(auto5) 자동 인식된/지정된 번호 기준 정밀 순차 변환
+                    const chunkSize = modeOpt === "auto1" ? 1 : (modeOpt === "auto3" ? 3 : 5);
                     const chunks = [];
                     for (let i = 0; i < targetNumbers.length; i += chunkSize) {
                         chunks.push(targetNumbers.slice(i, i + chunkSize));
@@ -14674,6 +14809,11 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                         const pct = Math.min(95, Math.round((cIdx / Math.max(1, chunks.length)) * 84) + 12);
                         setPdfProgress(pct, true);
 
+                        if (didAnyPdfApiCall) {
+                            await waitPdfCooldown(PDF_AI_COOLDOWN_MS, `${groupLabel} (${cIdx + 1}/${chunks.length}단계)`);
+                            if (pdfImportAbortFlag) break;
+                        }
+
                         if (statusEl) {
                             statusEl.style.color = "var(--accent)";
                             statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> <b>${escapeHtml(groupLabel)}</b> 정밀 변환 중... (${cIdx + 1}/${chunks.length}단계 · 누적 ${accumulatedMap.size}문항)`;
@@ -14682,6 +14822,14 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                         let ok = false;
                         for (let attempt = 0; attempt < 2; attempt++) {
                             if (pdfImportAbortFlag) break;
+                            if (attempt > 0) {
+                                await waitPdfCooldown(PDF_AI_COOLDOWN_MS, `${groupLabel} 재시도 준비`);
+                                if (pdfImportAbortFlag) break;
+                                if (statusEl) {
+                                    statusEl.style.color = "var(--accent)";
+                                    statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> <b>${escapeHtml(groupLabel)}</b> 자동 재시도 중...`;
+                                }
+                            }
                             try {
                                 const res = await runSinglePassAll(group);
                                 if (res.newlyAdded > 0 || res.rawCount > 0) {
@@ -14692,9 +14840,6 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
                                 lastDiagReason = `${groupLabel} 응답에 유효 문항 없음`;
                             } catch (chunkErr) {
                                 lastDiagReason = `${groupLabel} 오류: ${chunkErr.message}`;
-                                if (attempt === 0 && statusEl) {
-                                    statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> <b>${escapeHtml(groupLabel)}</b> 자동 재시도 중...`;
-                                }
                             }
                         }
                         if (!ok && !pdfImportAbortFlag) {
@@ -15015,13 +15160,13 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
             return filteredQuestions.length ? filteredQuestions : allQuestions;
         }
 
-        function pickMakerReferenceSamples(maxSamples = 5, preferSubjCode = null) {
+        function pickMakerReferenceSamples(maxSamples = 3, preferSubjCode = null) {
             const mode = document.getElementById("makerRefMode")?.value || "exam";
             const pool = getMakerReferencePool();
             if (!pool.length) return [];
             if (mode === "current") return [pool[0]];
 
-            // 선택된 시험지가 여러 개이면 각 시험지에서 골고루 라운드로빈 샘플링
+            // 선택된 시험지가 여러 개이면 각 시험지에서 골고루 라운드로빈 샘플링 (토큰 절감을 위해 상한 준수)
             const byExam = new Map();
             pool.forEach(q => {
                 const ex = String(q.exam || "기타 기출문제");
@@ -15030,7 +15175,7 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
             });
 
             const examKeys = Array.from(byExam.keys()).sort(() => Math.random() - 0.5);
-            const targetCount = Math.min(pool.length, Math.max(maxSamples, Math.min(6, examKeys.length)));
+            const targetCount = Math.min(pool.length, Math.max(1, Number(maxSamples) || 3));
             const picked = [];
             const usedIds = new Set();
 
@@ -15123,6 +15268,24 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
             if (txt) txt.textContent = "";
         }
 
+        function updateMakerParallelUi() {
+            const chk = document.getElementById("makerParallelCheck");
+            const row = document.getElementById("makerParallelRow");
+            const lbl = document.getElementById("makerParallelLabel");
+            if (!chk || !row || !lbl) return;
+            const keyCount = getGeminiConfig().apiKeys.length;
+            if (keyCount < 2) {
+                chk.checked = false;
+                chk.disabled = true;
+                row.style.opacity = "0.55";
+                lbl.textContent = `다중 API 키 병렬 생성 (키 2개 이상 등록 시 활성 · 현재 ${keyCount}개)`;
+            } else {
+                chk.disabled = false;
+                row.style.opacity = "1";
+                lbl.textContent = `다중 API 키 병렬 생성 (기본 OFF · 최대 ${Math.min(4, keyCount)}개 키 동시 · 서로 다른 프로젝트 키 권장)`;
+            }
+        }
+
         function openAiMakerModal() {
             const searchEl = document.getElementById("makerRefExamSearch");
             if (searchEl) searchEl.value = "";
@@ -15162,6 +15325,7 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
             renderMakerRefExamList();
             renderMakerSubjectChips();
             onMakerRefModeChange();
+            updateMakerParallelUi();
             renderAiMakerGeneratedList();
             openModal("aiMakerModal");
         }
@@ -15169,8 +15333,9 @@ ${singleQuestionMode ? "- ★단일 문항 집중 모드★: 요청한 단 1개 
         function formatSamplesForMakerPrompt(samples) {
             if (!samples || !samples.length) return "";
             return samples.map((q, idx) => {
-                const pText = String(q.passage || "").slice(0, 1100);
-                const chartHint = Array.isArray(q.charts) && q.charts.length ? `\n[차트 구조] ${JSON.stringify(q.charts).slice(0, 500)}` : "";
+                const rawP = String(q.passage || "");
+                const pText = rawP.length > 750 ? `${rawP.slice(0, 750)}...` : rawP;
+                const chartHint = Array.isArray(q.charts) && q.charts.length ? `\n[차트 구조] ${JSON.stringify(q.charts).slice(0, 360)}` : "";
                 return `=== [참고 기출 ${idx + 1}] (${q.exam} · ${q.subject} · ${q.number}번) ===
 발문: ${q.question}
 지문: ${pText || "(지문 없음)"}${chartHint}
@@ -15309,7 +15474,7 @@ ${dataRenderRules}
 }`;
         }
 
-        async function verifyGeneratedQuestionWithAi(qObj) {
+        async function verifyGeneratedQuestionWithAi(qObj, overrideKey = "") {
             const prompt = `아래 AI가 새로 제작한 기출문제 1문항을 검토위원 입장에서 독립적으로 풀어 검산하세요.
 수치 계산 오류, 정답 번호 불일치, 복수정답, 선지 모순이 발견되면 수정된 최종 문항을 반환하고, 완벽하면 그대로 유지해 JSON으로만 응답하세요.
 
@@ -15334,7 +15499,9 @@ ${qObj.choices.join("\n")}
                 prompt,
                 systemPrompt: "당신은 NCS·PSAT 기출문제 최종 검수·검산 위원입니다. 수학적·논리적 오류를 놓치지 말고 정확한 JSON만 출력하세요.",
                 jsonMode: true,
-                maxTokens: 4096
+                maxTokens: 4096,
+                overrideKey: overrideKey || "",
+                shouldAbort: () => aiMakerAbortFlag
             });
             const res = safeParseGeminiJson(raw);
             if (res && typeof res === "object") {
@@ -15376,6 +15543,7 @@ ${qObj.choices.join("\n")}
             const examName = (document.getElementById("makerExamName")?.value || "").trim() || `${new Date().getFullYear()} AI 제작 기출 (${defaultSubjTitle})`;
             const topicHint = (document.getElementById("makerTopicInput")?.value || "").trim();
             const doVerify = Boolean(document.getElementById("makerVerifyCheck")?.checked);
+            const wantParallel = Boolean(document.getElementById("makerParallelCheck")?.checked);
 
             isAiMakerRunning = true;
             aiMakerAbortFlag = false;
@@ -15396,114 +15564,385 @@ ${qObj.choices.join("\n")}
             const newBatch = [];
             const existingTitles = [];
 
-            // 선택된 과목들(전체 포함)을 총 문항 수에 맞춰 고르게 배분
-            const subjectPlan = [];
+            // 선택된 과목들(전체 포함)을 균등 배분하되, API 호출 횟수를 줄이기 위해 같은 과목끼리 묶어서 배정
+            const subjectCounts = new Map(targetSubjects.map(s => [s, 0]));
             for (let k = 0; k < totalCount; k++) {
-                subjectPlan.push(targetSubjects[k % targetSubjects.length]);
+                const s = targetSubjects[k % targetSubjects.length];
+                subjectCounts.set(s, (subjectCounts.get(s) || 0) + 1);
             }
+            const subjectPlan = [];
+            targetSubjects.forEach(s => {
+                const cnt = subjectCounts.get(s) || 0;
+                for (let c = 0; c < cnt; c++) subjectPlan.push(s);
+            });
+
+            // 20초 응답 기준 스마트 쿨타임: 직전 요청 시작 후 최소 간격(3.5초)만 보장 (이미 20초 지났으면 추가 대기 0초)
+            const MAKER_MIN_INTERVAL_MS = 3500;
+            let lastMakerReqStartedAt = 0;
+            const waitMakerSmartCooldown = async (label = "") => {
+                if (!lastMakerReqStartedAt || aiMakerAbortFlag) return;
+                const remain = MAKER_MIN_INTERVAL_MS - (Date.now() - lastMakerReqStartedAt);
+                if (remain <= 0) return;
+                const until = Date.now() + remain;
+                while (Date.now() < until && !aiMakerAbortFlag) {
+                    const sec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
+                    if (statusEl) {
+                        statusEl.style.color = "var(--accent)";
+                        statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> ${label ? `${escapeHtml(label)} · ` : ""}스마트 쿨타임 대기 중 (${sec}초)...`;
+                    }
+                    await new Promise(r => setTimeout(r, Math.min(180, Math.max(30, until - Date.now()))));
+                }
+            };
 
             try {
                 const systemPrompt = "당신은 최고 수준의 NCS·PSAT·공무원 기출문제 출제위원입니다. 참고 기출의 형식·논리·난이도를 완벽히 반영해 오류 없는 새 기출문제를 지정된 JSON 객체로만 출력하세요.";
                 let created = 0;
+                const partialErrors = [];
 
-                while (created < totalCount && !aiMakerAbortFlag) {
-                    const subjCode = subjectPlan[created];
-                    // 같은 과목이 연속될 때만(언어/문제해결 최대 2문항, 자료해석/수리는 1문항씩) 묶어서 호출
-                    const maxPerCall = (subjCode === "data" || subjCode === "math") ? 1 : 2;
-                    let batchSize = 1;
-                    while (batchSize < maxPerCall && (created + batchSize) < totalCount && subjectPlan[created + batchSize] === subjCode) {
-                        batchSize++;
+                // 병렬 생성 토글 ON + 사용 가능한 서로 다른 키 2개 이상 + 2문항 이상일 때만 키별 병렬 워커 가동
+                let parallelWorkers = [];
+                if (wantParallel && totalCount >= 2 && cfg.apiKeys.length >= 2) {
+                    const nowTs = Date.now();
+                    const readyKeys = [];
+                    const coolingKeys = [];
+                    for (let i = 0; i < cfg.apiKeys.length; i++) {
+                        const idx = (cfg.activeKeyIndex + i) % cfg.apiKeys.length;
+                        const k = cfg.apiKeys[idx];
+                        if (geminiKeyDeadSet.has(k)) continue;
+                        const until = geminiKeyCooldownUntil.get(k) || 0;
+                        if (until > nowTs) coolingKeys.push({ key: k, origIdx: idx, until });
+                        else readyKeys.push({ key: k, origIdx: idx });
+                    }
+                    parallelWorkers = readyKeys.length >= 2
+                        ? readyKeys
+                        : [...readyKeys, ...coolingKeys.sort((a, b) => a.until - b.until)];
+                    parallelWorkers = parallelWorkers.slice(0, Math.min(4, totalCount));
+                }
+
+                if (wantParallel && parallelWorkers.length >= 2) {
+                    // 각 키가 고르게 동시 작업할 수 있도록 작업 큐(과목별 묶음) 구성
+                    const targetPerWorker = Math.max(1, Math.ceil(totalCount / parallelWorkers.length));
+                    const tasks = [];
+                    let cursor = 0;
+                    while (cursor < totalCount) {
+                        const subjCode = subjectPlan[cursor];
+                        const subjMax = (subjCode === "data" || subjCode === "math") ? 2 : 3;
+                        const maxPerCall = Math.min(subjMax, targetPerWorker);
+                        let batchSize = 1;
+                        while (batchSize < maxPerCall && (cursor + batchSize) < totalCount && subjectPlan[cursor + batchSize] === subjCode) {
+                            batchSize++;
+                        }
+                        tasks.push({
+                            taskIdx: tasks.length,
+                            subjCode,
+                            startNumber: existingCountInExam + cursor + 1,
+                            batchSize
+                        });
+                        cursor += batchSize;
                     }
 
-                    const startNumber = existingCountInExam + created + 1;
-                    const pct = Math.min(92, Math.round((created / totalCount) * 84) + 10);
-                    setMakerProgress(pct, true);
+                    const activeWorkerCount = Math.min(parallelWorkers.length, tasks.length);
+                    let nextTaskPtr = 0;
+                    let inFlight = 0;
 
-                    if (statusEl) {
-                        statusEl.style.color = "var(--accent)";
-                        statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> [${getSubjectShortName(subjCode)}] ${startNumber}번${batchSize > 1 ? `~${startNumber + batchSize - 1}번` : ""} 출제 중... (${created}/${totalCount} 완료)`;
-                    }
+                    const updateParallelStatus = () => {
+                        const pct = Math.min(94, Math.round((created / totalCount) * 84) + 10);
+                        setMakerProgress(pct, true);
+                        if (statusEl && !aiMakerAbortFlag) {
+                            statusEl.style.color = "var(--accent)";
+                            statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> 병렬 출제 중 (${activeWorkerCount}개 키 동시 · 작업 ${inFlight}개 진행 · ${created}/${totalCount}문항 완료)`;
+                        }
+                    };
 
-                    const samples = pickMakerReferenceSamples(5, subjCode);
-                    const prompt = buildAiMakerGeneratePrompt({
-                        subjCode,
-                        subtypeCode,
-                        difficulty,
-                        examName,
-                        topicHint,
-                        samples,
-                        patternGuide: aiMakerPatternCache,
-                        startNumber,
-                        countInBatch: batchSize,
-                        existingTitles: existingTitles.slice(-6)
-                    });
-
-                    const raw = await callGeminiAPI({
-                        prompt,
-                        systemPrompt,
-                        jsonMode: true,
-                        maxTokens: 8192
-                    });
-                    const parsed = safeParseGeminiJson(raw);
-                    const arr = extractPdfQuestionArray(parsed);
-                    if (!arr.length) {
-                        throw new Error("AI가 유효한 문항 JSON을 생성하지 못했습니다. 다시 시도해 주세요.");
-                    }
-
-                    for (let i = 0; i < arr.length && created < totalCount && i < batchSize; i++) {
-                        const rawQ = arr[i];
-                        const qText = String(rawQ.question || "").trim();
-                        const choicesArr = extractChoicesArray(rawQ);
-                        if (!qText || choicesArr.length < 2) continue;
-
-                        const num = existingCountInExam + created + 1;
-                        const qObj = {
-                            id: `AIM-${Date.now().toString(36).toUpperCase()}-${num}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
-                            sourceFile: sourceFileName,
-                            category: `${subjCode}_${subtypeCode}`,
-                            year: yearStr,
-                            exam: examName,
-                            subject: getSubjectDefaultName(subjCode),
-                            bookType: "AI제작",
-                            number: num,
-                            question: qText,
-                            passage: String(rawQ.passage || ""),
-                            charts: Array.isArray(rawQ.charts) ? rawQ.charts : [],
-                            choiceCharts: Array.isArray(rawQ.choiceCharts) ? rawQ.choiceCharts : null,
-                            choices: choicesArr,
-                            answer: Number(rawQ.answer) || 1
-                        };
-
-                        if (doVerify && !aiMakerAbortFlag) {
-                            if (statusEl) {
-                                statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> [${getSubjectShortName(subjCode)}] ${num}번 문항 자동 검산·정답 검증 중...`;
+                    const callWithWorkerKey = async (worker, apiParams) => {
+                        const waitLocal = async (ms) => {
+                            if (!(ms > 0)) return;
+                            const until = Date.now() + ms;
+                            while (Date.now() < until) {
+                                if (aiMakerAbortFlag) throw new Error("사용자가 작업을 중지했습니다.");
+                                await new Promise(r => setTimeout(r, Math.min(150, Math.max(25, until - Date.now()))));
                             }
+                        };
+                        if (worker.lastReqAt > 0) {
+                            const rem = MAKER_MIN_INTERVAL_MS - (Date.now() - worker.lastReqAt);
+                            if (rem > 0) await waitLocal(rem);
+                        }
+                        worker.lastReqAt = Date.now();
+                        try {
+                            return await callGeminiAPI({
+                                ...apiParams,
+                                overrideKey: worker.key,
+                                shouldAbort: () => aiMakerAbortFlag
+                            });
+                        } catch (firstErr) {
+                            if (aiMakerAbortFlag) throw firstErr;
+                            const msg = String(firstErr?.message || "");
+                            if (isTransientServerError(0, msg) && !isRateLimitError(0, msg) && !isKeyAuthError(0, msg)) {
+                                showToast(`#${worker.origIdx + 1}번 키 혼잡 → 3초 후 동일 키 1회 재시도`);
+                                await waitLocal(GEMINI_TRANSIENT_RETRY_DELAY_MS);
+                                worker.lastReqAt = Date.now();
+                                return await callGeminiAPI({
+                                    ...apiParams,
+                                    overrideKey: worker.key,
+                                    shouldAbort: () => aiMakerAbortFlag
+                                });
+                            }
+                            if (isRateLimitError(0, msg)) {
+                                geminiKeyCooldownUntil.set(worker.key, Date.now() + GEMINI_KEY_RATE_COOLDOWN_MS);
+                                showToast(`#${worker.origIdx + 1}번 키 429 한도 초과(60초 휴식) → 예비 키로 자동 전환`);
+                            } else if (isKeyAuthError(0, msg)) {
+                                geminiKeyDeadSet.add(worker.key);
+                                showToast(`#${worker.origIdx + 1}번 키 인증 오류 → 예비 키로 자동 전환`);
+                            } else {
+                                throw firstErr;
+                            }
+                            // 전용 키 실패 시 정상 키 풀로 안전 폴백
+                            return await callGeminiAPI({
+                                ...apiParams,
+                                overrideKey: "",
+                                shouldAbort: () => aiMakerAbortFlag
+                            });
+                        }
+                    };
+
+                    const runWorkerLoop = async (worker) => {
+                        worker.lastReqAt = 0;
+                        while (!aiMakerAbortFlag) {
+                            const myIdx = nextTaskPtr++;
+                            if (myIdx >= tasks.length) break;
+                            const task = tasks[myIdx];
+                            inFlight++;
+                            updateParallelStatus();
                             try {
-                                await verifyGeneratedQuestionWithAi(qObj);
-                            } catch (vErr) {
-                                console.warn("자동 검산 생략:", vErr);
+                                const sampleLimit = (task.subjCode === "data" || task.subjCode === "math") ? 2 : 3;
+                                const samples = pickMakerReferenceSamples(sampleLimit, task.subjCode);
+                                const slotCue = `[병렬 슬롯 ${task.taskIdx + 1}/${tasks.length}: 다른 문항과 겹치지 않는 독창적 주제·수치 사용]`;
+                                const mergedTopicHint = topicHint ? `${topicHint} / ${slotCue}` : slotCue;
+                                const prompt = buildAiMakerGeneratePrompt({
+                                    subjCode: task.subjCode,
+                                    subtypeCode,
+                                    difficulty,
+                                    examName,
+                                    topicHint: mergedTopicHint,
+                                    samples,
+                                    patternGuide: aiMakerPatternCache,
+                                    startNumber: task.startNumber,
+                                    countInBatch: task.batchSize,
+                                    existingTitles: existingTitles.slice(-6)
+                                });
+
+                                const raw = await callWithWorkerKey(worker, {
+                                    prompt,
+                                    systemPrompt,
+                                    jsonMode: true,
+                                    maxTokens: task.batchSize >= 2 ? 12288 : 8192
+                                });
+                                const parsed = safeParseGeminiJson(raw);
+                                const arr = extractPdfQuestionArray(parsed);
+                                if (!arr.length) {
+                                    throw new Error(`${task.startNumber}번 응답에 유효한 문항 JSON이 없습니다.`);
+                                }
+
+                                let addedInTask = 0;
+                                for (let i = 0; i < arr.length && i < task.batchSize; i++) {
+                                    if (aiMakerAbortFlag) break;
+                                    const rawQ = arr[i];
+                                    const qText = String(rawQ.question || "").trim();
+                                    const choicesArr = extractChoicesArray(rawQ);
+                                    if (!qText || choicesArr.length < 2) continue;
+
+                                    const num = task.startNumber + addedInTask;
+                                    const qObj = {
+                                        id: `AIM-${Date.now().toString(36).toUpperCase()}-${num}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+                                        sourceFile: sourceFileName,
+                                        category: `${task.subjCode}_${subtypeCode}`,
+                                        year: yearStr,
+                                        exam: examName,
+                                        subject: getSubjectDefaultName(task.subjCode),
+                                        bookType: "AI제작",
+                                        number: num,
+                                        question: qText,
+                                        passage: String(rawQ.passage || ""),
+                                        charts: Array.isArray(rawQ.charts) ? rawQ.charts : [],
+                                        choiceCharts: Array.isArray(rawQ.choiceCharts) ? rawQ.choiceCharts : null,
+                                        choices: choicesArr,
+                                        answer: Number(rawQ.answer) || 1
+                                    };
+
+                                    if (doVerify && !aiMakerAbortFlag) {
+                                        try {
+                                            if (worker.lastReqAt > 0) {
+                                                const rem = MAKER_MIN_INTERVAL_MS - (Date.now() - worker.lastReqAt);
+                                                if (rem > 0) await new Promise(r => setTimeout(r, rem));
+                                            }
+                                            worker.lastReqAt = Date.now();
+                                            await verifyGeneratedQuestionWithAi(qObj, worker.key);
+                                        } catch (vErr) {
+                                            try {
+                                                if (!aiMakerAbortFlag) await verifyGeneratedQuestionWithAi(qObj, "");
+                                            } catch (vErr2) {
+                                                console.warn("병렬 자동 검산 생략:", vErr2);
+                                            }
+                                        }
+                                    }
+
+                                    newBatch.push(qObj);
+                                    aiMakerGeneratedIds.push(qObj.id);
+                                    existingTitles.push(qText.slice(0, 45));
+                                    created++;
+                                    addedInTask++;
+
+                                    mergeQuestions([qObj], sourceFileName);
+                                    renderAiMakerGeneratedList();
+                                    updateParallelStatus();
+                                }
+                                if (addedInTask === 0) {
+                                    throw new Error(`${task.startNumber}번 문항 형식이 올바르지 않습니다.`);
+                                }
+                            } catch (taskErr) {
+                                if (!aiMakerAbortFlag) {
+                                    partialErrors.push(`${task.startNumber}번(#${worker.origIdx + 1}키): ${taskErr.message}`);
+                                }
+                            } finally {
+                                inFlight = Math.max(0, inFlight - 1);
+                                updateParallelStatus();
                             }
                         }
+                    };
 
-                        newBatch.push(qObj);
-                        aiMakerGeneratedIds.push(qObj.id);
-                        existingTitles.push(qText.slice(0, 45));
-                        created++;
+                    const workerPromises = [];
+                    for (let w = 0; w < activeWorkerCount; w++) {
+                        workerPromises.push(runWorkerLoop({ ...parallelWorkers[w] }));
+                    }
+                    await Promise.all(workerPromises);
 
-                        // 1문항씩 생성될 때마다 즉시 문제은행 및 화면 반영
-                        mergeQuestions([qObj], sourceFileName);
+                    if (newBatch.length) {
+                        newBatch.sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
                         focusImportedPdfQuestions(sourceFileName, examName);
                         renderAiMakerGeneratedList();
+                    }
+                } else {
+                    while (created < totalCount && !aiMakerAbortFlag) {
+                        const subjCode = subjectPlan[created];
+                        // 같은 과목끼리 묶어 1회 호출당 2~3문항 생성 (호출 수 및 대기시간 절감)
+                        const maxPerCall = (subjCode === "data" || subjCode === "math") ? 2 : 3;
+                        let batchSize = 1;
+                        while (batchSize < maxPerCall && (created + batchSize) < totalCount && subjectPlan[created + batchSize] === subjCode) {
+                            batchSize++;
+                        }
+
+                        const startNumber = existingCountInExam + created + 1;
+                        const pct = Math.min(92, Math.round((created / totalCount) * 84) + 10);
+                        setMakerProgress(pct, true);
+
+                        await waitMakerSmartCooldown(`[${getSubjectShortName(subjCode)}] ${startNumber}번 준비`);
+                        if (aiMakerAbortFlag) break;
+
+                        if (statusEl) {
+                            statusEl.style.color = "var(--accent)";
+                            statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> [${getSubjectShortName(subjCode)}] ${startNumber}번${batchSize > 1 ? `~${startNumber + batchSize - 1}번` : ""} 출제 중... (${created}/${totalCount} 완료)`;
+                        }
+
+                        // 샘플 다이어트: 자료해석/수리 2문항, 의사소통/문제해결 3문항만 전송해 입력 토큰(TPM) 및 응답시간 절감
+                        const sampleLimit = (subjCode === "data" || subjCode === "math") ? 2 : 3;
+                        const samples = pickMakerReferenceSamples(sampleLimit, subjCode);
+                        const prompt = buildAiMakerGeneratePrompt({
+                            subjCode,
+                            subtypeCode,
+                            difficulty,
+                            examName,
+                            topicHint,
+                            samples,
+                            patternGuide: aiMakerPatternCache,
+                            startNumber,
+                            countInBatch: batchSize,
+                            existingTitles: existingTitles.slice(-6)
+                        });
+
+                        lastMakerReqStartedAt = Date.now();
+                        const raw = await callGeminiAPI({
+                            prompt,
+                            systemPrompt,
+                            jsonMode: true,
+                            maxTokens: batchSize >= 2 ? 12288 : 8192,
+                            shouldAbort: () => aiMakerAbortFlag
+                        });
+                        const parsed = safeParseGeminiJson(raw);
+                        const arr = extractPdfQuestionArray(parsed);
+                        if (!arr.length) {
+                            throw new Error("AI가 유효한 문항 JSON을 생성하지 못했습니다. 다시 시도해 주세요.");
+                        }
+
+                        let addedInBatch = 0;
+                        for (let i = 0; i < arr.length && created < totalCount && i < batchSize; i++) {
+                            const rawQ = arr[i];
+                            const qText = String(rawQ.question || "").trim();
+                            const choicesArr = extractChoicesArray(rawQ);
+                            if (!qText || choicesArr.length < 2) continue;
+
+                            const num = existingCountInExam + created + 1;
+                            const qObj = {
+                                id: `AIM-${Date.now().toString(36).toUpperCase()}-${num}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+                                sourceFile: sourceFileName,
+                                category: `${subjCode}_${subtypeCode}`,
+                                year: yearStr,
+                                exam: examName,
+                                subject: getSubjectDefaultName(subjCode),
+                                bookType: "AI제작",
+                                number: num,
+                                question: qText,
+                                passage: String(rawQ.passage || ""),
+                                charts: Array.isArray(rawQ.charts) ? rawQ.charts : [],
+                                choiceCharts: Array.isArray(rawQ.choiceCharts) ? rawQ.choiceCharts : null,
+                                choices: choicesArr,
+                                answer: Number(rawQ.answer) || 1
+                            };
+
+                            if (doVerify && !aiMakerAbortFlag) {
+                                await waitMakerSmartCooldown(`[${getSubjectShortName(subjCode)}] ${num}번 검산 준비`);
+                                if (!aiMakerAbortFlag) {
+                                    if (statusEl) {
+                                        statusEl.innerHTML = `<span class="spinner" style="width:13px;height:13px;border-width:2px;"></span> [${getSubjectShortName(subjCode)}] ${num}번 문항 자동 검산·정답 검증 중...`;
+                                    }
+                                    try {
+                                        lastMakerReqStartedAt = Date.now();
+                                        await verifyGeneratedQuestionWithAi(qObj);
+                                    } catch (vErr) {
+                                        console.warn("자동 검산 생략:", vErr);
+                                    }
+                                }
+                            }
+
+                            newBatch.push(qObj);
+                            aiMakerGeneratedIds.push(qObj.id);
+                            existingTitles.push(qText.slice(0, 45));
+                            created++;
+                            addedInBatch++;
+
+                            // 1문항씩 생성될 때마다 즉시 문제은행 및 화면 반영
+                            mergeQuestions([qObj], sourceFileName);
+                            focusImportedPdfQuestions(sourceFileName, examName);
+                            renderAiMakerGeneratedList();
+                        }
+                        if (addedInBatch === 0) {
+                            throw new Error("생성된 문항 형식이 올바르지 않습니다. 다시 시도해 주세요.");
+                        }
                     }
                 }
 
                 setMakerProgress(100, true);
                 if (!newBatch.length) {
-                    throw new Error("생성된 문항이 없습니다.");
+                    const errDetail = partialErrors.length ? ` (${partialErrors[0]})` : "";
+                    throw new Error(`생성된 문항이 없습니다${errDetail}.`);
                 }
                 if (statusEl) {
-                    statusEl.style.color = "var(--green)";
-                    statusEl.textContent = `총 ${newBatch.length}문항을 '${examName}'으로 제작해 시험지 화면에 띄웠습니다! 수정·삭제하거나 .js로 저장할 수 있습니다.`;
+                    if (partialErrors.length) {
+                        statusEl.style.color = "var(--accent)";
+                        statusEl.textContent = `총 ${newBatch.length}문항을 '${examName}'으로 제작했습니다. (일부 실패 ${partialErrors.length}건: ${partialErrors[0]})`;
+                    } else {
+                        statusEl.style.color = "var(--green)";
+                        statusEl.textContent = `총 ${newBatch.length}문항을 '${examName}'으로 제작해 시험지 화면에 띄웠습니다! 수정·삭제하거나 .js로 저장할 수 있습니다.`;
+                    }
                 }
                 showToast(`AI 기출 ${newBatch.length}문항 제작 완료!`);
             } catch (err) {
